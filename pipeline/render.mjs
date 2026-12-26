@@ -8,7 +8,7 @@
 // v1.1（10-08 晚，按观众实测改）：--no-subtitle 的输出一律带「_无字幕」（给了 -o 也加）；--scan 扫片拼图、--check-marks 关键词前后帧拼图；
 // --stills 出图前把同一前缀的旧静帧挪进 旧静帧/。
 
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,9 +32,9 @@ const HELP = `用法：
   --no-subtitle           不画字幕（页面地址加 ?nosub=1，页面里的 NOSUB 开关生效；回剪映统一加字幕时用）。
                           输出文件名自动加「_无字幕」（给了 -o 也加，名字里已经有「无字幕」就不再加），
                           不会覆盖带字幕的成片；静帧、检查图的文件名也加「_无字幕」
-  --check-determinism auto|秒,秒  确定性检查（v1.3，不出片）：每个时刻在新打开的页面里单独截一张，再先跳到片尾附近、
-                          倒回来截一张，比两张是否逐像素相同。不同 = 画面跟 seek 的先后有关（常见原因：画布的 lineCap、
-                          lineJoin、setLineDash、globalAlpha 等状态没复位，漏到了下一帧），按时间顺序出片时不一定看得出。
+  --check-determinism auto|秒,秒  确定性检查（不出片）：基准页单独 seek(t) 截一张，对照 A 同页「t→far→t/2→t」回来那张、
+                          以及独立新开的 B 页严格按「far→t/2→t」首次跳入后截的那张（解码像素对比）。不一致 = 画面跟 seek 先后
+                          或首次远端跳入状态有关（常见原因：lineCap、setLineDash、globalAlpha 没复位）。每轮关掉自建页面。
                           auto = 取片长的 25%、50%、75%
   --scan                  扫片拼图：每秒 3 帧、每格 480×270、一张 4×8 格（约 10.7 秒），按片长出几张
                           （检查/扫片_1.png …，旧的同名扫片先删掉），看截断、叠字、空白、换镜头
@@ -53,11 +53,15 @@ const HELP = `用法：
   --gpu                   允许 Chrome 用 GPU（默认关，软件渲染更稳定、并行时不抢显卡）
   --keep                  保留临时目录（调试用）；--tmp <目录> 临时目录放哪（默认系统临时目录）
   --chrome <路径>         Chrome 可执行文件（默认自动找：环境变量 CHROME_PATH → Google Chrome → Chromium → Edge → Brave）
+  --verify                成片/预览编码后、覆盖正式文件前自动验收：h264/yuv420p、尺寸、帧率、精确帧数、视频流时长、
+                          音轨（AAC 或按预期无音轨）用 ffprobe 核验；核验失败退出 1、保留旧成片。另抽样 25%/50%/75% 三帧，全接近全黑只警告
+  --debug-cdp             调试：--check-determinism 打印每轮及结束时的自建 target / 监听器 / pending 计数
 `;
 
 // ---------------- 参数 ----------------
 function parseArgs(argv) {
   const o = { _: [] };
+  const num = (a, raw, ok, want) => { const v = Number(raw); if (!Number.isFinite(v) || !ok(v)) die(`参数 ${a} 不合法：「${raw}」（要${want}）`); return v; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => { if (i + 1 >= argv.length) die(`参数 ${a} 后面缺值`); return argv[++i]; };
@@ -68,19 +72,29 @@ function parseArgs(argv) {
       case '--no-audio': o.noAudio = true; break;
       case '--config': o.config = val(); break;
       case '--no-subtitle': case '--nosub': o.noSub = true; break;
-      case '--fps': o.fps = +val(); break;
-      case '--scale': o.scale = +val(); break;
-      case '--duration': o.duration = +val(); break;
-      case '--from': o.from = +val(); break;
-      case '--to': o.to = +val(); break;
-      case '--format': o.format = val(); break;
-      case '--quality': o.quality = +val(); break;
-      case '--crf': o.crf = +val(); break;
+      case '--fps': o.fps = num(a, val(), (v) => v > 0, '大于 0 的有限帧率'); break;
+      case '--scale': o.scale = num(a, val(), (v) => v > 0, '大于 0 的有限缩放'); break;
+      case '--duration': o.duration = num(a, val(), (v) => v > 0, '大于 0 的秒数'); break;
+      case '--from': o.from = num(a, val(), (v) => v >= 0, '非负秒数'); break;
+      case '--to': o.to = num(a, val(), (v) => v > 0, '大于 0 的秒数'); break;
+      case '--format': o.format = val(); if (o.format !== 'png' && o.format !== 'jpeg') die('--format 只能是 png 或 jpeg'); break;
+      case '--quality': o.quality = num(a, val(), (v) => Number.isInteger(v) && v >= 0 && v <= 100, '0–100 的整数'); break;
+      case '--crf': o.crf = num(a, val(), (v) => Number.isInteger(v) && v >= 0 && v <= 51, '0–51 的整数'); break;
       case '--preview': o.preview = true; break;
-      case '--stills': o.stills = val().split(',').map((s) => +s.trim()).filter((x) => Number.isFinite(x)); break;
+      case '--stills': {
+        const raw = val(), parts = raw.split(',');
+        if (!parts.length || parts.some((s) => !s.trim() || !Number.isFinite(Number(s)) || Number(s) < 0)) die(`--stills 要是逗号隔开的非负秒数（例如 2.1,7.5），不能有空项、负数或非数字：「${raw}」`);
+        o.stills = parts.map((s) => Number(s)); break;
+      }
       case '--scan': o.scan = true; break;
       case '--check-marks': o.checkMarks = true; break;
-      case '--check-determinism': o.determinism = val(); break;
+      case '--check-determinism': {
+        const raw = val();
+        if (raw !== 'auto') { const parts = raw.split(','); if (!parts.length || parts.some((s) => !s.trim() || !Number.isFinite(Number(s)) || Number(s) < 0)) die(`--check-determinism 写 auto 或逗号隔开的非负秒数：「${raw}」`); }
+        o.determinism = raw; break;
+      }
+      case '--verify': o.verify = true; break;
+      case '--debug-cdp': o.debugCdp = true; break;
       case '--outdir': o.outdir = val(); break;
       case '--prefix': o.prefix = val(); break;
       case '--gpu': o.gpu = true; break;
@@ -101,19 +115,27 @@ const fmtS = (ms) => (ms / 1000).toFixed(1) + ' 秒';
 const bjTime = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });   // 本机时间（v1.3 起不再固定北京时间）
 
 // ---------------- 极简 CDP 客户端 ----------------
-class CDP {
+export class CDP {
   constructor(url) {
-    this.url = url; this.seq = 0; this.pending = new Map(); this.listeners = [];
+    this.url = url; this.seq = 0; this.pending = new Map(); this.listeners = []; this.closed = false; this._ownedTargets = new Set();
+  }
+  _teardown(err) {
+    if (this.closed) return; this.closed = true;
+    const e = err || new Error('Chrome 连接已断开');
+    for (const p of this.pending.values()) p.reject(e);
+    this.pending.clear();
+    for (const l of this.listeners) { if (l.timer) clearTimeout(l.timer); if (l.reject) l.reject(e); }
+    this.listeners = [];
   }
   open() {
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.url);
       this.ws = ws;
       ws.onopen = () => resolve();
-      ws.onerror = (e) => reject(new Error(`连不上 Chrome 调试端口：${e.message || this.url}`));
-      ws.onclose = () => { for (const p of this.pending.values()) p.reject(new Error('Chrome 连接已断开')); this.pending.clear(); };
+      ws.onerror = (e) => { if (!this.closed) reject(new Error(`连不上 Chrome 调试端口：${e.message || this.url}`)); };
+      ws.onclose = () => this._teardown(new Error('Chrome 连接已断开'));
       ws.onmessage = (ev) => {
-        const m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8'));
+        let m; try { m = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); } catch { return; }
         if (m.id !== undefined) {
           const p = this.pending.get(m.id);
           if (!p) return;
@@ -121,12 +143,13 @@ class CDP {
           if (m.error) p.reject(new Error(`${p.method} 失败：${m.error.message}${m.error.data ? '（' + m.error.data + '）' : ''}`));
           else p.resolve(m.result);
         } else if (m.method) {
-          for (const l of this.listeners) if (l.method === m.method && (!l.session || l.session === m.sessionId)) l.fn(m.params);
+          for (const l of [...this.listeners]) if (l.method === m.method && (!l.session || l.session === m.sessionId)) l.fn(m.params);
         }
       };
     });
   }
   send(method, params = {}, sessionId, timeoutMs = 60000) {
+    if (this.closed) return Promise.reject(new Error(`CDP 已断开，发不了 ${method}`));
     const id = ++this.seq;
     const msg = { id, method, params };
     if (sessionId) msg.sessionId = sessionId;
@@ -137,18 +160,24 @@ class CDP {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.ws.send(JSON.stringify(msg));
+      try { this.ws.send(JSON.stringify(msg)); }
+      catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
     });
   }
-  on(method, fn, session) { this.listeners.push({ method, fn, session }); }
+  on(method, fn, session) {
+    const l = { method, fn, session }; this.listeners.push(l);
+    return () => { const i = this.listeners.indexOf(l); if (i >= 0) this.listeners.splice(i, 1); };
+  }
   once(method, session, timeoutMs = 60000) {
-    return new Promise((resolve, reject) => {
-      const l = { method, session, fn: (p) => { clearTimeout(timer); this.listeners.splice(this.listeners.indexOf(l), 1); resolve(p); } };
-      const timer = setTimeout(() => { this.listeners.splice(this.listeners.indexOf(l), 1); reject(new Error(`等 ${method} 超过 ${timeoutMs / 1000} 秒`)); }, timeoutMs);
+    let l;
+    const p = new Promise((resolve, reject) => {
+      l = { method, session, reject, fn: (params) => { clearTimeout(l.timer); const i = this.listeners.indexOf(l); if (i >= 0) this.listeners.splice(i, 1); resolve(params); } };
+      l.timer = setTimeout(() => { const i = this.listeners.indexOf(l); if (i >= 0) this.listeners.splice(i, 1); reject(new Error(`等 ${method} 超过 ${timeoutMs / 1000} 秒`)); }, timeoutMs);
       this.listeners.push(l);
     });
+    return p;
   }
-  close() { try { this.ws.close(); } catch {} }
+  close() { try { this.ws && this.ws.close(); } catch {} this._teardown(new Error('CDP 客户端已关闭')); }
 }
 
 // ---------------- Chrome ----------------
@@ -179,9 +208,9 @@ export const CHROME_HINT = `找不到 Chrome。
   · 或者用 --chrome <路径> 指定别的 Chromium 内核浏览器（Edge、Brave、Chromium；没实测），
     也可以设环境变量 CHROME_PATH=<路径>。`;
 
-async function launchChrome(opts, tmp) {
+export async function launchChrome(opts, tmp) {
   const exe = findChrome(opts.chrome);
-  if (!exe) die(opts.chrome ? `--chrome 给的路径不存在：${opts.chrome}` : CHROME_HINT);
+  if (!exe) fail(opts.chrome ? `--chrome 给的路径不存在或文件不在：${opts.chrome}` : CHROME_HINT);
   const userDir = path.join(tmp, 'chrome-profile');
   const args = [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${userDir}`,
@@ -195,28 +224,34 @@ async function launchChrome(opts, tmp) {
     'about:blank',
   ];
   const proc = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-  let errText = '';
-  proc.stderr.on('data', (d) => { if (errText.length < 20000) errText += d; });
-  proc.stderr.on('error', () => {});
+  let errText = '', spawnErr = null;
+  proc.on('error', (e) => { spawnErr = e; });
+  if (proc.stderr) {
+    proc.stderr.on('data', (d) => { if (errText.length < 20000) errText += d; });
+    proc.stderr.on('error', () => {});
+  }
   const portFile = path.join(userDir, 'DevToolsActivePort');
   const t0 = Date.now();
-  while (true) {
-    const m = errText.match(/DevTools listening on (ws:\/\/\S+)/);
-    if (m) return { proc, ws: m[1], userDir };
-    if (fs.existsSync(portFile)) {
-      const [port, p] = fs.readFileSync(portFile, 'utf8').trim().split('\n');
-      if (port && p) return { proc, ws: `ws://127.0.0.1:${port}${p}`, userDir };
+  try {
+    while (true) {
+      if (spawnErr) fail(`Chrome 进程启动失败（${exe}）：${spawnErr.message}`);
+      const m = errText.match(/DevTools listening on (ws:\/\/\S+)/);
+      if (m) return { proc, ws: m[1], userDir };
+      if (fs.existsSync(portFile)) {
+        const [port, p] = fs.readFileSync(portFile, 'utf8').trim().split('\n');
+        if (port && p) return { proc, ws: `ws://127.0.0.1:${port}${p}`, userDir };
+      }
+      if (proc.exitCode !== null || proc.signalCode !== null) fail(`Chrome 启动后立刻退出了：\n${errText.slice(0, 2000)}`);
+      if (Date.now() - t0 > 30000) { proc.kill('SIGKILL'); fail(`Chrome 30 秒内没有给出调试地址：\n${errText.slice(0, 2000)}`); }
+      await sleep(25);
     }
-    if (proc.exitCode !== null || proc.signalCode !== null) fail(`Chrome 启动后立刻退出了：\n${errText.slice(0, 2000)}`);
-    if (Date.now() - t0 > 30000) { proc.kill('SIGKILL'); fail(`Chrome 30 秒内没有给出调试地址：\n${errText.slice(0, 2000)}`); }
-    await sleep(25);
-  }
+  } catch (e) { await killChrome(proc, userDir); throw e; }
 }
 
 // 关 Chrome：先 SIGTERM，2 秒没退再 SIGKILL；最后把命令行里带着本次临时目录的残留子进程（GPU、渲染进程等）清掉
 // ——临时目录名是唯一的，不会误伤别的渲染任务或日常用的 Chrome。
 // （试过先发 CDP 的 Browser.close，Chrome 反而会卡在退出流程里好几秒，所以不用。）
-async function killChrome(proc, userDir) {
+export async function killChrome(proc, userDir) {
   if (proc && proc.exitCode === null && proc.signalCode === null) {
     proc.kill('SIGTERM');
     for (let i = 0; i < 40 && proc.exitCode === null && proc.signalCode === null; i++) await sleep(50);
@@ -250,48 +285,72 @@ async function openPage(cdp, htmlPath, query = '') {
     }
   } catch { /* 复制不了也照常打开：页面里没调用 动效 就不影响 */ }
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
-  const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
-  const S = (m, p, t) => cdp.send(m, p, sessionId, t);
-  const errors = [];
-  cdp.on('Runtime.exceptionThrown', (p) => {
-    const d = p.exceptionDetails || {};
-    errors.push(`${d.exception?.description || d.text || '未知错误'}（${d.url ? path.basename(decodeURIComponent(d.url)) : ''}:${d.lineNumber ?? '?'}）`);
-  }, sessionId);
-  cdp.on('Runtime.consoleAPICalled', (p) => {
-    if (p.type === 'error' || p.type === 'warning') console.log(`  页面 console.${p.type}：${p.args.map((a) => a.value ?? a.description ?? '').join(' ').slice(0, 300)}`);
-  }, sessionId);
-  cdp.on('Log.entryAdded', (p) => {
-    const e = p.entry;
-    if (e.level === 'error' && e.source !== 'violation') console.log(`  页面报错：${e.text.slice(0, 300)}${e.url ? '（' + decodeURIComponent(e.url) + '）' : ''}`);
-  }, sessionId);
-  await S('Page.enable');
-  await S('Runtime.enable');
-  await S('Log.enable');
-  await S('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
-  const loaded = cdp.once('Page.loadEventFired', sessionId, 60000);
-  const nav = await S('Page.navigate', { url: pathToFileURL(path.resolve(htmlPath)).href + query });
-  if (nav.errorText) fail(`页面打不开：${nav.errorText}`);
-  await loaded;
-  // 等页面准备好：window.seek 是函数，且 window.ready 不是 false；页面一报错就停
-  const t0 = Date.now();
-  while (true) {
+  cdp._ownedTargets.add(targetId);
+  let sessionId = null, disposed = false;
+  const unsubs = [];
+  const dispose = async () => {
+    if (disposed) return; disposed = true;
+    for (const u of unsubs.splice(0)) { try { u(); } catch {} }
+    if (sessionId) {
+      for (let i = cdp.listeners.length - 1; i >= 0; i--) {
+        const l = cdp.listeners[i]; if (l.session !== sessionId) continue;
+        if (l.timer) clearTimeout(l.timer); cdp.listeners.splice(i, 1);
+      }
+      try { await cdp.send('Target.detachFromTarget', { sessionId }, undefined, 5000); } catch {}
+    }
+    try { await cdp.send('Target.closeTarget', { targetId }, undefined, 10000); } catch {}
+    cdp._ownedTargets.delete(targetId);
+  };
+  try {
+    ({ sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true }));
+    const S = (m, p, t) => cdp.send(m, p, sessionId, t);
+    const errors = [];
+    unsubs.push(cdp.on('Runtime.exceptionThrown', (p) => {
+      const d = p.exceptionDetails || {};
+      errors.push(`${d.exception?.description || d.text || '未知错误'}（${d.url ? path.basename(decodeURIComponent(d.url)) : ''}:${d.lineNumber ?? '?'}）`);
+    }, sessionId));
+    unsubs.push(cdp.on('Runtime.consoleAPICalled', (p) => {
+      if (p.type === 'error' || p.type === 'warning') console.log(`  页面 console.${p.type}：${p.args.map((a) => a.value ?? a.description ?? '').join(' ').slice(0, 300)}`);
+    }, sessionId));
+    unsubs.push(cdp.on('Log.entryAdded', (p) => {
+      const e = p.entry;
+      if (e.level === 'error' && e.source !== 'violation') console.log(`  页面报错：${e.text.slice(0, 300)}${e.url ? '（' + decodeURIComponent(e.url) + '）' : ''}`);
+    }, sessionId));
+    await S('Page.enable');
+    await S('Runtime.enable');
+    await S('Log.enable');
+    await S('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
+    let loaded = false;
+    unsubs.push(cdp.on('Page.loadEventFired', () => { loaded = true; }, sessionId));
+    const nav = await S('Page.navigate', { url: pathToFileURL(path.resolve(htmlPath)).href + query });
+    if (nav.errorText) fail(`页面打不开：${nav.errorText}`);
+    const tl0 = Date.now();
+    while (!loaded) {
+      if (errors.length) fail(`页面加载时出错：\n  ${errors.join('\n  ')}`);
+      if (Date.now() - tl0 > 30000) fail('页面 30 秒内没有完成加载（loadEventFired 未触发）');
+      await sleep(40);
+    }
+    // 等页面准备好：window.seek 是函数，且 window.ready 不是 false；页面一报错就停
+    const t0 = Date.now();
+    while (true) {
+      if (errors.length) fail(`页面加载时出错：\n  ${errors.join('\n  ')}`);
+      const ok = await evaluate(S, `typeof window.seek === 'function' && window.ready !== false`);
+      if (ok) break;
+      if (Date.now() - t0 > 20000) fail('页面 20 秒内没有定义 window.seek(t)（或 window.ready 一直是 false）');
+      await sleep(100);
+    }
+    const info = await evaluate(S, `(async () => {
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      const tl = window.TL || {};
+      return {
+        duration: (typeof window.DURATION === 'number' ? window.DURATION : (typeof tl.duration === 'number' ? tl.duration : null)),
+        sw: document.documentElement.scrollWidth, sh: document.documentElement.scrollHeight,
+      };
+    })()`, 30000);
     if (errors.length) fail(`页面加载时出错：\n  ${errors.join('\n  ')}`);
-    const ok = await evaluate(S, `typeof window.seek === 'function' && window.ready !== false`);
-    if (ok) break;
-    if (Date.now() - t0 > 20000) fail('页面 20 秒内没有定义 window.seek(t)（或 window.ready 一直是 false）');
-    await sleep(100);
-  }
-  const info = await evaluate(S, `(async () => {
-    if (document.fonts && document.fonts.ready) await document.fonts.ready;
-    const tl = window.TL || {};
-    return {
-      duration: (typeof window.DURATION === 'number' ? window.DURATION : (typeof tl.duration === 'number' ? tl.duration : null)),
-      sw: document.documentElement.scrollWidth, sh: document.documentElement.scrollHeight,
-    };
-  })()`, 30000);
-  if (errors.length) fail(`页面加载时出错：\n  ${errors.join('\n  ')}`);
-  if (info.sw > W || info.sh > H) console.log(`  注意：页面内容尺寸 ${info.sw}×${info.sh} 超出 ${W}×${H}，超出部分不会被截到`);
-  return { S, errors, info };
+    if (info.sw > W || info.sh > H) console.log(`  注意：页面内容尺寸 ${info.sw}×${info.sh} 超出 ${W}×${H}，超出部分不会被截到`);
+    return { S, errors, info, targetId, sessionId, dispose };
+  } catch (e) { await dispose(); throw e; }
 }
 
 async function evaluate(S, expression, timeoutMs = 30000) {
@@ -329,6 +388,62 @@ function writeAsync(stream, buf) {
   });
 }
 
+function pngPixelsEqual(a, b) {
+  if (Buffer.compare(a, b) === 0) return true;
+  const dec = (buf) => spawnSync('ffmpeg', ['-v', 'error', '-i', 'pipe:0', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'], { input: buf, maxBuffer: 1 << 28 });
+  const ra = dec(a), rb = dec(b);
+  if (ra.status !== 0 || rb.status !== 0 || ra.stdout.length !== rb.stdout.length) return false;
+  return Buffer.compare(ra.stdout, rb.stdout) === 0;
+}
+
+// --verify：出片后、覆盖正式文件前核验编码/尺寸/帧率/精确帧数/时长/音轨；抽样黑帧只警告
+function verifyOutput(file, { outW, outH, fps, nFrames, outLen, expectAudio }) {
+  let probe;
+  try {
+    const out = execFileSync('ffprobe', ['-v', 'error', '-count_frames', '-show_streams', '-of', 'json', file], { encoding: 'utf8', maxBuffer: 1 << 24, stdio: ['ignore', 'pipe', 'pipe'] });
+    probe = JSON.parse(out);
+  } catch (e) { throw new Error(`--verify 验收失败：ffprobe 读取失败（${e.message}），未覆盖旧成片`); }
+  const streams = Array.isArray(probe.streams) ? probe.streams : [];
+  const v = streams.find((s) => s.codec_type === 'video'), audios = streams.filter((s) => s.codec_type === 'audio');
+  const errs = [];
+  if (!v) errs.push('成片里没有视频流');
+  else {
+    if (v.codec_name !== 'h264') errs.push(`视频编码是 ${v.codec_name}，期望 h264`);
+    if (v.pix_fmt !== 'yuv420p') errs.push(`像素格式是 ${v.pix_fmt}，期望 yuv420p`);
+    if (v.width !== outW || v.height !== outH) errs.push(`分辨率 ${v.width}×${v.height}，期望 ${outW}×${outH}`);
+    const m = String(v.avg_frame_rate || v.r_frame_rate || '').match(/^(\d+)\/(\d+)$/);
+    const rate = m && Number(m[2]) ? Number(m[1]) / Number(m[2]) : NaN;
+    if (!Number.isFinite(rate) || Math.abs(rate - fps) > Math.max(1e-3, fps * 1e-4)) errs.push(`实际帧率 ${v.avg_frame_rate || v.r_frame_rate}，期望 ${fps}`);
+    const nb = v.nb_read_frames && v.nb_read_frames !== 'N/A' ? Number(v.nb_read_frames) : Number(v.nb_frames);
+    if (!Number.isFinite(nb) || nb !== nFrames) errs.push(`解码帧数 ${Number.isFinite(nb) ? nb : '未知'}，期望精确等于 ${nFrames} 帧`);
+    let vd = Number(v.duration);
+    if (!Number.isFinite(vd) && v.duration_ts !== undefined && v.time_base) {
+      const tb = String(v.time_base).match(/^(\d+)\/(\d+)$/);
+      if (tb && Number(tb[2]) && Number.isFinite(Number(v.duration_ts))) vd = Number(v.duration_ts) * Number(tb[1]) / Number(tb[2]);
+    }
+    if (!Number.isFinite(vd)) errs.push('无法从视频流确定视频时长（duration 与 duration_ts×time_base 都不可用）');
+    else if (Math.abs(vd - outLen) > 1 / fps + 1e-3) errs.push(`视频流时长 ${vd.toFixed(4)} 秒，与期望 ${outLen.toFixed(4)} 秒相差超过 1 帧`);
+  }
+  if (expectAudio) {
+    if (!audios.length) errs.push('应有口播音轨（--audio/默认口播存在），但成片没有音轨');
+    else if (audios[0].codec_name !== 'aac') errs.push(`音轨编码是 ${audios[0].codec_name}，期望 aac`);
+  } else if (audios.length) errs.push(`预期无音轨，但成片有 ${audios.length} 条音轨`);
+  if (errs.length) throw new Error(`--verify 验收未通过（本次临时成片已删，已有同名正式成片保持原样）：\n  - ${errs.join('\n  - ')}`);
+
+  const nearBlack = [];
+  try {
+    for (const p of [0.25, 0.5, 0.75]) {
+      const t = Math.max(0, Math.min(outLen - 0.001, outLen * p));
+      const r = spawnSync('ffmpeg', ['-v', 'error', '-ss', t.toFixed(3), '-i', file, '-frames:v', '1', '-vf', 'scale=64:36,format=gray', '-f', 'rawvideo', '-'], { maxBuffer: 1 << 20 });
+      if (r.status === 0 && r.stdout.length) {
+        let sum = 0; for (const b of r.stdout) sum += b;
+        if (sum / r.stdout.length < 2) nearBlack.push(p);
+      }
+    }
+  } catch {}
+  return nearBlack.length === 3 ? '  注意：--verify 抽样 25%/50%/75% 三帧都接近全黑（若是黑场/淡入设计可忽略，否则请查页面画面）' : '';
+}
+
 // ---------------- 主流程 ----------------
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
@@ -351,13 +466,19 @@ async function main() {
   const fromCfg = (k) => (cfg[k] ? path.resolve(cfgDir, cfg[k]) : null);
   if (opts.stills && (opts.scan || opts.checkMarks)) die('--stills 和 --scan / --check-marks 分两次跑');
   if (opts.determinism && (opts.stills || opts.scan || opts.checkMarks)) die('--check-determinism 单独跑');
+  if (opts.determinism && opts.verify) die('--verify 不和 --check-determinism 一起跑');
   const mode = opts.determinism ? 'determinism' : opts.stills ? 'stills' : (opts.scan || opts.checkMarks) ? 'check' : opts.preview ? 'preview' : 'final';
+  if (opts.verify && mode !== 'final' && mode !== 'preview') die('--verify 只在出成片或 --preview 时可用，不能和 --stills / --scan / --check-marks 一起用');
   const nsTag = opts.noSub ? '_无字幕' : '';   // 不画字幕时，所有输出文件名都带「_无字幕」，不覆盖带字幕的版本
-  const fps = opts.fps || (mode === 'preview' ? 10 : 30);
-  const scale = opts.scale || (mode === 'preview' ? 0.5 : 1);
+  const fps = opts.fps ?? (mode === 'preview' ? 10 : 30);
+  const scale = opts.scale ?? (mode === 'preview' ? 0.5 : 1);
   const format = opts.format || cfg.format || 'png';
-  const quality = opts.quality || 92;
+  if (format !== 'png' && format !== 'jpeg') die(`截图 format 只能是 png 或 jpeg（作品.json 里写的是 ${cfg.format}）`);
+  const quality = opts.quality ?? 92;
   const crf = opts.crf ?? (mode === 'preview' ? 26 : 18);
+  const outW = 2 * Math.round(W * scale / 2), outH = 2 * Math.round(H * scale / 2);
+  if (outW < 2 || outH < 2) die(`--scale ${scale} 算出的编码尺寸 ${outW}×${outH} 太小（至少 2×2）`);
+  if (opts.from !== undefined && opts.to !== undefined && !(opts.to > opts.from)) die(`--to（${opts.to}）要大于 --from（${opts.from}）`);
   const defAudio = fromCfg('audio') || path.join(pageDir, '口播.wav');
   let audio = opts.noAudio ? null : (opts.audio ? path.resolve(opts.audio) : defAudio);
   if (audio && !fs.existsSync(audio)) {
@@ -368,10 +489,11 @@ async function main() {
   const query = opts.noSub ? '?nosub=1' : '';
 
   const tmp = fs.mkdtempSync(path.join(opts.tmp || os.tmpdir(), 'render-'));
-  let chrome = null, cdp = null, ff = null, part = null, userDir = path.join(tmp, 'chrome-profile');
+  let chrome = null, cdp = null, ff = null, part = null, userDir = path.join(tmp, 'chrome-profile'), mainPage = null;
   let cleaned = false;
   const cleanup = async () => {
     if (cleaned) return; cleaned = true;
+    if (mainPage) { try { await mainPage.dispose(); } catch {} mainPage = null; }
     try { cdp && cdp.close(); } catch {}
     await killChrome(chrome, userDir);
     if (ff && ff.exitCode === null) ff.kill('SIGKILL');
@@ -389,35 +511,57 @@ async function main() {
     await cdp.open();
     const port = new URL(launched.ws).port;
     console.log(`[${bjTime()}] Chrome 已启动（调试端口 ${port}，临时目录 ${tmp}）`);
-    const { S, errors, info } = await openPage(cdp, html, query);
+    mainPage = await openPage(cdp, html, query);
+    const { S, errors, info } = mainPage;
     if (opts.noSub) {
       const hasSwitch = await evaluate(S, `typeof NOSUB !== 'undefined' ? NOSUB : null`);
       if (hasSwitch !== true) console.log('  注意：页面里没有 NOSUB 开关，--no-subtitle 不起作用（页面要有 const NOSUB = /[?&]nosub=1/.test(location.search)）');
     }
     const tLoad = Date.now() - T0;
 
-    // ---------- 确定性检查（v1.3）：同一个 t，单独 seek 和「先跳到别处再回来」画出来要一模一样 ----------
+    // ---------- 确定性检查：同页 t→far→t/2→t 对照 + 独立新页基准与跨页对照；每轮关掉自建页面，不累积 target/监听器 ----------
     if (mode === 'determinism') {
       const dur = opts.duration || info.duration || (audio ? probeDuration(audio) : null);
       if (!dur) fail('不知道时长：请用 --duration 指定，或在页面里设 window.DURATION');
       const times = opts.determinism === 'auto' ? [0.25, 0.5, 0.75].map((k) => +(dur * k).toFixed(2))
-        : opts.determinism.split(',').map((x) => +x.trim()).filter((x) => Number.isFinite(x));
+        : opts.determinism.split(',').map((x) => Number(x.trim()));
       if (!times.length) fail('--check-determinism 后面写 auto，或用逗号隔开的秒数');
-      const far = +(dur * 0.95).toFixed(2);
+      const far = +(dur * 0.95).toFixed(2), shot0 = { format: 'png', scale: 0.5 }, shotMid = { format: 'png', scale: 0.25 };
+      await mainPage.dispose(); mainPage = null;
+      const cdpStats = () => `自建 target=${cdp._ownedTargets.size}、监听器=${cdp.listeners.length}、pending=${cdp.pending.size}`;
       let bad = 0;
       for (const t of times) {
-        const p = await openPage(cdp, html, query);           // 每个时刻都用新打开的页面，先单独截
-        const a = await seekAndShoot(p.S, p.errors, t, { format: 'png', scale: 0.5 });
-        await seekAndShoot(p.S, p.errors, far, { format: 'png', scale: 0.25 });
-        await seekAndShoot(p.S, p.errors, Math.max(0, t / 2), { format: 'png', scale: 0.25 });
-        const b = await seekAndShoot(p.S, p.errors, t, { format: 'png', scale: 0.5 });
-        const same = Buffer.compare(a, b) === 0;
-        if (!same) bad++;
-        console.log(`  ${same ? '✓' : '✗'} ${t.toFixed(2)} 秒：单独 seek 和「先跳到 ${far} 秒、${(t / 2).toFixed(2)} 秒再回来」${same ? '一样' : '不一样'}`);
+        let pA = null, pB = null;
+        try {
+          pA = await openPage(cdp, html, query);
+          const aFresh = await seekAndShoot(pA.S, pA.errors, t, shot0);
+          await seekAndShoot(pA.S, pA.errors, far, shotMid);
+          await seekAndShoot(pA.S, pA.errors, Math.max(0, t / 2), shotMid);
+          const aBack = await seekAndShoot(pA.S, pA.errors, t, shot0);
+
+          // B 页是独立新页面，严格先跳 far → t/2 再 seek 回 t（不在跳之前先访问 t），抓「首次从远端跳入」的状态污染
+          pB = await openPage(cdp, html, query);
+          await seekAndShoot(pB.S, pB.errors, far, shotMid);
+          await seekAndShoot(pB.S, pB.errors, Math.max(0, t / 2), shotMid);
+          const bBack = await seekAndShoot(pB.S, pB.errors, t, shot0);
+
+          const samePageOk = pngPixelsEqual(aFresh, aBack), crossSeqOk = pngPixelsEqual(aFresh, bBack);
+          const same = samePageOk && crossSeqOk;
+          if (!same) {
+            bad++;
+            const why = [!samePageOk ? '同页先跳走再回来画面变了（seek 顺序残留）' : '', !crossSeqOk ? '独立新页首次按 far→t/2→t 跳入的画面与基准页单独 seek(t) 不同（首次远端跳入污染）' : ''].filter(Boolean).join('；');
+            console.log(`  ✗ ${t.toFixed(2)} 秒：不一致 —— ${why}`);
+          } else console.log(`  ✓ ${t.toFixed(2)} 秒：同页跳转对照、独立新页远端跳入对照都与单独 seek 一致`);
+        } finally {
+          if (pA) await pA.dispose();
+          if (pB) await pB.dispose();
+        }
+        if (opts.debugCdp) console.log(`    [debug-cdp] 本轮结束：${cdpStats()}`);
       }
-      console.log(bad ? `✗ ${bad} / ${times.length} 个时刻不一致：画面跟 seek 的先后有关。每帧开头把画布状态整套复位（ctx.reset() 后再设默认值；离屏画布也要），用到随机数的在 seek(t) 里重建种子，再跑一次。`
+      console.log(bad ? `✗ ${bad} / ${times.length} 个时刻不一致：画面跟 seek 的先后或页面初始化有关。每帧开头把画布状态整套复位（ctx.reset() 后再设默认值；离屏画布也要），用到随机数的在 seek(t) 里重建种子，再跑一次。`
         : `✓ ${times.length} 个时刻都一致`);
       console.log(`[${bjTime()}] 完成，用时 ${fmtS(Date.now() - T0)}`);
+      if (opts.debugCdp) console.log(`  [debug-cdp] 退出前：${cdpStats()}`);
       if (bad) process.exitCode = 2;
       return;
     }
@@ -443,7 +587,7 @@ async function main() {
       const files = [];
       for (const t of opts.stills) {
         const jpg = opts.format === 'jpeg';   // v1.3：命令行写了 --format jpeg 就出 jpg（风格文件夹的 静帧/ 用 jpg）
-        const buf = await seekAndShoot(S, errors, t, jpg ? { format: 'jpeg', quality: opts.quality || 90, scale: 1 } : { format: 'png', scale: 1 });
+        const buf = await seekAndShoot(S, errors, t, jpg ? { format: 'jpeg', quality: opts.quality ?? 90, scale: 1 } : { format: 'png', scale: 1 });
         const f = path.join(outdir, `${prefix}_静帧_${t.toFixed(2)}s.${jpg ? 'jpg' : 'png'}`);
         fs.writeFileSync(f, buf);
         files.push(f);
@@ -465,8 +609,8 @@ async function main() {
       if (!dur) fail('不知道时长：请用 --duration 指定，或在页面里设 window.DURATION');
       const outdir = path.resolve(opts.outdir || path.join(pageDir, '检查'));
       fs.mkdirSync(outdir, { recursive: true });
-      const lastT = Math.max(0, (Math.ceil(dur * 30 - 1e-6) - 1) / 30);   // 成片最后一帧的时间
-      const frameT = (t) => Math.min(Math.max(0, Math.round(t * 30) / 30), lastT);   // 对到成片的帧上
+      const lastT = Math.max(0, (Math.ceil(dur * fps - 1e-6) - 1) / fps);   // 实际 fps 下最后一帧的时间
+      const frameT = (t) => Math.min(Math.max(0, Math.round(t * fps) / fps), lastT);   // 对到实际 fps 的帧上
       let nSheet = 0;
       const sheetOf = async (times, cols, file) => {   // 截一组小图，按 cols 列拼成一张（最后一行不满时空着）
         const sub = fs.mkdtempSync(path.join(tmp, 'sheet-'));
@@ -527,7 +671,6 @@ async function main() {
     if (nsTag && !path.basename(out).includes('无字幕')) { const ext = path.extname(out); out = out.slice(0, out.length - ext.length) + nsTag + (ext || '.mp4'); }
     fs.mkdirSync(path.dirname(out), { recursive: true });
     part = out.replace(/\.mp4$/i, '') + '.rendering.mp4';
-    const outW = Math.round(W * scale), outH = Math.round(H * scale);
     console.log(`  ${mode === 'preview' ? '预览' : '成片'}：${from}–${to} 秒，${fps} 帧/秒，共 ${nFrames} 帧，${outW}×${outH}，截图 ${format}${audio ? '，音频 ' + path.basename(audio) : '，无音频'}${opts.noSub ? '，不画字幕' : ''}`);
     console.log(`  输出：${out}`);
 
@@ -563,6 +706,11 @@ async function main() {
     ff.stdin.end();
     const code = await ffDone;
     if (code !== 0) fail(`ffmpeg 编码失败（退出码 ${code}）：\n${ffErr.slice(-3000)}`);
+    if (opts.verify) {
+      const note = verifyOutput(part, { outW, outH, fps, nFrames, outLen, expectAudio: !!audio });
+      console.log(`  ✓ --verify 验收通过：h264 yuv420p ${outW}×${outH}、${fps} 帧/秒、${nFrames} 帧${audio ? '、AAC 音轨' : '、无音轨（按预期）'}`);
+      if (note) console.log(note);
+    }
     fs.renameSync(part, out); part = null;
     const tFrames = Date.now() - tStart;
     const per = tFrames / nFrames;

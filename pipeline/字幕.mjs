@@ -2,9 +2,10 @@
 // 字幕.mjs：口播 → 字幕.json（句子、显示字幕、字级时间）+ 字幕.srt。两条路：
 //   有 whisper：node 字幕.mjs <作品目录>               whisper-cli 转写 + DTW 字级时间；有 稿子.txt 就按稿子改错字、按稿子标点分句
 //   没 whisper：node 字幕.mjs <作品目录> --no-whisper  只用 稿子.txt + ffmpeg 静音检测排时间（句子边界要人对一遍）
-// 选项：--audio 文件（默认 作品.json 的 audio 或 口播.wav）  --script 稿子.txt  --model ggml-xxx.bin  -o 字幕.json  --max 20（每条字幕最多几个字，64 像素字号单行约放得下 20 个）
+// 选项：--audio 文件（默认 作品.json 的 audio 或 口播.wav）  --script 稿子.txt  --model ggml-xxx.bin  -o 字幕.json  --max 20（正整数，每条字幕最多几个字）
 //       --trim auto      按稿子自动裁掉口播两头稿子里没有的话（剪口播时带进来的邻句），原文件留成 口播_裁前.wav，裁完自动重跑
 //       --trim 起,止     手动裁：只留原口播的 起–止 秒（秒数按 口播_裁前.wav，也就是没裁过的原口播算）
+//       --no-audio-check  不打印额外的音量/电平、片头片尾长静音提示（不影响原有的静音检测排轴与纯静音报错）
 // whisper 识别的原文（带秒数）存在作品目录的 whisper原文.txt / .json；「识别改正」每条都带秒数，稿子里没有的话会说在哪、多半是什么。
 // 出处：我们做交付方案时的试验 1（静音检测 -30dB/0.04 秒找句界）、试验 2（按字数摊时间，平均差 0.08 秒、最差 0.28 秒）。
 // v1.1（10-08 晚，按观众实测改）：识别改正带秒数和原因、存 whisper 原文、--trim。
@@ -19,11 +20,15 @@ const A = process.argv.slice(2), o = { _: [], max: 20 };
 for (let i = 0; i < A.length; i++) {
   const a = A[i], v = () => A[++i] ?? die(`参数 ${a} 后面缺值`);
   if (a === '--audio') o.audio = v(); else if (a === '--script') o.script = v(); else if (a === '--model') o.model = v();
-  else if (a === '-o' || a === '--out') o.out = v(); else if (a === '--max') o.max = +v(); else if (a === '--no-whisper') o.noWhisper = true;
+  else if (a === '-o' || a === '--out') o.out = v(); else if (a === '--max') o.maxRaw = v(); else if (a === '--no-whisper') o.noWhisper = true;
   else if (a === '--trim') o.trim = v();
-  else if (a === '-h' || a === '--help') { console.log(fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 9).join('\n')); process.exit(0); }
+  else if (a === '--no-audio-check') o.noAudioCheck = true;
+  else if (a === '-h' || a === '--help') { console.log(fs.readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 10).join('\n')); process.exit(0); }
   else if (a.startsWith('-')) die(`不认识的参数：${a}`); else o._.push(a);
 }
+const maxVal = o.maxRaw === undefined ? 20 : Number(o.maxRaw);
+if (!Number.isSafeInteger(maxVal) || maxVal < 1) die(`--max 要是正整数（例如 20），收到：${o.maxRaw}`);
+o.max = maxVal;
 const dir = path.resolve(o._[0] || '.');
 const cfg = fs.existsSync(path.join(dir, '作品.json')) ? JSON.parse(fs.readFileSync(path.join(dir, '作品.json'), 'utf8')) : {};
 const audio = path.resolve(dir, o.audio || cfg.audio || '口播.wav');
@@ -77,22 +82,28 @@ function splitCues(us, max) {
         if (sil) { let best = 1e9; for (let i = lo; i <= hi; i++) { const d = Math.abs(p[i].start - sil.e); if (d < best) { best = d; k = i; } } }   // 静音结束后说的第一个字开新的一条
         else { let best = -1; for (let i = lo; i <= hi; i++) { const g = p[i].start - p[i - 1].end; if (g > best) { best = g; k = i; } } }
       }
+      k = Math.max(1, Math.min(p.length - 1, k));
       return [p.slice(0, k), p.slice(k)]; };
     while (parts.some((p) => p.length > max)) parts = parts.flatMap((p) => (p.length > max ? cut(p) : [p]));
     for (const p of parts) res.push({ us: p, sid: c.sid });
   }
   return res;
 }
-// 静音检测：-30 dB、最短 0.04 秒（试验 1 里这组最好）。返回 [{s, e}]
-function silenceList() {
-  const r = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', audio, '-af', 'silencedetect=noise=-30dB:d=0.04', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 });
-  const S = []; let s = null;
+// 静音检测（-30 dB、最短 0.04 秒）+ 整体电平（volumedetect）一趟跑完；只读分析，不改口播文件
+function analyzeAudio() {
+  const r = spawnSync('ffmpeg', ['-hide_banner', '-nostats', '-i', audio, '-af', 'silencedetect=noise=-30dB:d=0.04,volumedetect', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  if (r.error || r.status !== 0) die(`音频静音/电平分析失败：${r.error?.message || String(r.stderr || '').slice(-500)}`);
+  const S = []; let s = null, meanDb = null, maxDb = null;
+  const num = (x) => (x === '-inf' || x === '-Infinity' ? -Infinity : Number(x));
   for (const line of String(r.stderr || '').split('\n')) {
     const a = line.match(/silence_start: (-?[\d.]+)/), b = line.match(/silence_end: ([\d.]+)/);
     if (a) s = Math.max(0, +a[1]); if (b && s !== null) { S.push({ s, e: +b[1] }); s = null; }
+    const m = line.match(/mean_volume:\s*(-inf|-?[\d.]+)\s*dB/), x = line.match(/max_volume:\s*(-inf|-?[\d.]+)\s*dB/);
+    if (m) meanDb = num(m[1]);
+    if (x) maxDb = num(x[1]);
   }
   if (s !== null) S.push({ s, e: duration });
-  return S;
+  return { silences: S, meanDb, maxDb };
 }
 // 把每条字幕里的字按字宽在 [start, end] 里摊开
 function spread(cue) {
@@ -101,12 +112,34 @@ function spread(cue) {
 }
 
 // ---------- 静音合并：间隔不到 0.035 秒的两段静音算一段；去掉片头片尾 ----------
-const SIL = []; for (const x of silenceList()) { const l = SIL[SIL.length - 1]; if (l && x.s - l.e < 0.035) l.e = x.e; else SIL.push({ ...x }); }
+const audioStats = analyzeAudio();
+const SIL = []; for (const x of audioStats.silences) { const l = SIL[SIL.length - 1]; if (l && x.s - l.e < 0.035) l.e = x.e; else SIL.push({ ...x }); }
 let sp0 = 0, sp1 = duration;
 if (SIL.length && SIL[0].s <= 0.05) sp0 = SIL[0].e;
 if (SIL.length && SIL[SIL.length - 1].e >= duration - 0.05) sp1 = SIL[SIL.length - 1].s;
+let quietFallback = false;
+if (!(sp1 - sp0 >= 0.05)) {
+  // 整段低于 -30 dB 静音线：用解码 PCM 是否有非零样本区分「纯数字静音」和「很轻的有效信号」，不用固定 dB 阈值误杀小声口播
+  const pcm = spawnSync('ffmpeg', ['-v', 'error', '-i', audio, '-vn', '-c:a', 'pcm_s16le', '-f', 's16le', '-'], { maxBuffer: 1 << 28 });   // 保持原声道解码，避免左右反相混成单声道抵消成假静音
+  if (pcm.error || pcm.status !== 0) die(`音频 PCM 解码失败：${pcm.error?.message || String(pcm.stderr || '').slice(-300)}`);
+  let nonZero = 0, peak = 0;
+  for (let i = 0; i + 1 < pcm.stdout.length; i += 2) { const v = pcm.stdout.readInt16LE(i); if (v !== 0) { nonZero++; const a = Math.abs(v); if (a > peak) peak = a; } }
+  if (!nonZero) die(`口播没有可排时间的有效语音：解码 PCM 全为零样本（数字纯静音，时长 ${duration.toFixed(2)} 秒）。请检查是不是传错了音频文件，或口播还没录进去`);
+  // 声音很轻、整段低于 -30 dB 静音线但确有信号：用全长铺时间并提示电平
+  sp0 = 0; sp1 = duration; quietFallback = true;
+  audioStats.pcmPeakDb = 20 * Math.log10(peak / 32768);
+}
 const PAUSES = SIL.filter((x) => x.s > sp0 + 0.05 && x.e < sp1 - 0.05);
 const notes = [];   // 要人核对的地方
+if (!o.noAudioCheck) {
+  const fmtDb = (v) => (v === null ? '未知' : v === -Infinity ? '-∞' : v.toFixed(1));
+  if (quietFallback || (audioStats.meanDb !== null && (audioStats.meanDb <= -35 || (audioStats.maxDb !== null && audioStats.maxDb <= -45)))) {
+    notes.push(`口播音量/电平偏低（平均 ${fmtDb(audioStats.meanDb)} dBFS、峰值 ${fmtDb(audioStats.maxDb)} dBFS；参考阈值：平均≤-35 或峰值≤-45，或整段低于 -30 dB 静音线）${quietFallback ? '，静音检测把整段都当成了静音，已按音频全长排时间' : ''}。这是辅助判断（非 LUFS 响度），请听一下口播；脚本不会自动增益或改写口播，可用 --no-audio-check 关闭本提示`);
+  }
+  const headSil = SIL.length && SIL[0].s <= 0.05 ? SIL[0].e : 0, tailSil = SIL.length && SIL[SIL.length - 1].e >= duration - 0.05 ? duration - SIL[SIL.length - 1].s : 0;
+  if (headSil >= 1.5) notes.push(`片头有约 ${headSil.toFixed(2)} 秒连续静音（≥1.5 秒）：不处理会让画面开头干等，确认是否要裁掉（字幕.mjs --trim 起,止）`);
+  if (tailSil >= 1.5) notes.push(`片尾有约 ${tailSil.toFixed(2)} 秒连续静音（≥1.5 秒）：分镜 duration 可按口播语音结束时间写，确认片尾是否要留这么长空白声音`);
+}
 let cues = [], method = '', fixes = [];
 const extra = [];   // 识别出来、稿子里没有的话：{where: 'head'|'tail'|'mid', text, start, end}
 
@@ -114,23 +147,28 @@ if (o.noWhisper) {
   // ---------- 后备：稿子 + 静音检测 ----------
   if (!scriptPath) die('没有 whisper 时要给稿子：作品目录里放 稿子.txt，或 --script 稿子.txt');
   method = '稿子 + ffmpeg 静音检测（-30 dB、0.04 秒）排句界，句内按字宽摊时间；没有语音识别';
-  cues = splitCues(units(fs.readFileSync(scriptPath, 'utf8')), o.max);
+  const scriptUnits = units(fs.readFileSync(scriptPath, 'utf8'));
+  if (!scriptUnits.length) die('稿子里没有可排时间的中英文或数字（空稿或只有标点），请检查 稿子.txt');
+  cues = splitCues(scriptUnits, o.max);
   const L = cues.map((c) => c.us.reduce((a, u) => a + weight(u), 0)), tot = L.reduce((a, b) => a + b, 0), rate = (sp1 - sp0) / tot;
+  if (!(tot > 0) || !(rate > 0)) die('稿子字数或有效语音时长异常，无法排字幕时间');
   // 动态规划：第 k 个句界选一处停顿（或者「没找到停顿」，按字数估的位置），让每条字幕的时长最接近 字数×语速；停顿越长越像句界
   const N = cues.length; let cum = 0;
   const cands = []; for (let k = 1; k < N; k++) { cum += L[k - 1]; const est = sp0 + (sp1 - sp0) * cum / tot;
     const endS = /[。！？!?]/.test(cues[k - 1].us[cues[k - 1].us.length - 1].after || '');
     cands.push([{ t: est, s: est, e: est, virt: true, pen: 0.35 }, ...PAUSES.map((p) => ({ t: (p.s + p.e) / 2, s: p.s, e: p.e, pen: -Math.min(p.e - p.s, 0.3) * (endS ? 1.5 : 1) }))]); }
-  let prev = [{ t: sp0, cost: 0, path: [] }];
+  let prev = [{ t: sp0, s: sp0, e: sp0, cost: 0, path: [] }];
   for (let k = 0; k < N - 1; k++) {
     prev = cands[k].map((c) => { let best = null;
-      for (const p of prev) { if (c.t <= p.t + 0.15) continue; const v = p.cost + Math.abs((c.t - p.t) - L[k] * rate) + c.pen; if (!best || v < best.cost) best = { t: c.t, cost: v, path: [...p.path, c] }; }
+      for (const p of prev) { if (c.s <= p.e + 1e-6) continue; const v = p.cost + Math.abs((c.s - p.e) - L[k] * rate) + c.pen; if (!best || v < best.cost) best = { t: c.t, s: c.s, e: c.e, cost: v, path: [...p.path, c] }; }
       return best; }).filter(Boolean);
-    if (!prev.length) die('排时间失败：稿子的句子比音频里的停顿多太多？检查稿子和口播是不是同一段');
+    if (!prev.length) die('排时间失败：稿子的句子比音频里的停顿多太多，或有效语音长度放不下所有句子？检查稿子和口播是不是同一段');
   }
-  const fin = prev.map((p) => ({ ...p, cost: p.cost + Math.abs((sp1 - p.t) - L[N - 1] * rate) })).sort((a, b) => a.cost - b.cost)[0];
+  const finList = prev.filter((p) => sp1 - p.s > 1e-6).map((p) => ({ ...p, cost: p.cost + Math.abs((sp1 - p.s) - L[N - 1] * rate) })).sort((a, b) => a.cost - b.cost);
+  if (!finList.length) die('排时间失败：尾段放不下最后一条字幕，检查音频时长与稿子是否匹配');
+  const fin = finList[0];
   const B = fin.path;
-  cues.forEach((c, k) => { c.start = k === 0 ? sp0 : B[k - 1].e; c.end = k === N - 1 ? sp1 : B[k].s; if (c.end - c.start < 0.2) c.end = c.start + 0.2; });
+  cues.forEach((c, k) => { c.start = k === 0 ? sp0 : B[k - 1].e; c.end = k === N - 1 ? sp1 : B[k].s; });
   B.forEach((b, k) => { if (b.virt) notes.push(`第 ${k + 1}/${k + 2} 条之间（约 ${b.t.toFixed(2)} 秒）没找到停顿，按字数估的，听一下`); });
   const used = new Set(B.filter((b) => !b.virt).map((b) => b.s));
   for (const p of PAUSES) if (!used.has(p.s) && p.e - p.s >= 0.08) notes.push(`${p.s.toFixed(2)}–${p.e.toFixed(2)} 秒有停顿没当句界（句中换气，或者漏掉的句界）`);
@@ -170,7 +208,7 @@ if (o.noWhisper) {
     if (!rec.length) die('whisper 没识别出字（音频是不是静音？）');
     if (scriptPath) {
       // 稿子和识别结果按字对齐：对上的字用识别的时间；稿子里有、识别里没有的字按前后插值；不一样的地方记进「识别改正」
-      const S = units(fs.readFileSync(scriptPath, 'utf8')); const n = S.length, m = rec.length, eq = (a, b) => a.text.toLowerCase() === b.text.toLowerCase();
+      const S = units(fs.readFileSync(scriptPath, 'utf8')); if (!S.length) die('稿子里没有可排时间的中英文或数字（空稿或只有标点），请检查 稿子.txt'); const n = S.length, m = rec.length, eq = (a, b) => a.text.toLowerCase() === b.text.toLowerCase();
       const D = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
       for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) D[i][j] = eq(S[i - 1], rec[j - 1]) ? D[i - 1][j - 1] + 1 : Math.max(D[i - 1][j], D[i][j - 1]);
       const pair = new Array(n).fill(-1); for (let i = n, j = m; i > 0 && j > 0;) { if (eq(S[i - 1], rec[j - 1])) { pair[i - 1] = j - 1; i--; j--; } else if (D[i - 1][j] >= D[i][j - 1]) i--; else j--; }
@@ -235,15 +273,60 @@ if (o.noWhisper) {
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-// ---------- 整理输出：字级时间收进所在字幕条；显示时间比语音早 0.05 秒出现，显示到下一条出现 ----------
+// ---------- 整理输出：统一在 0.01 秒整数精度上排时间；条间语音不重叠、show < hide、条内字起点严格递增 ----------
+if (!cues.length || cues.some((c) => !c.us || !c.us.length)) die('没有生成有效字幕（稿子为空或没有可识别的语音），未写出字幕文件');
+const durCs = Math.max(1, Math.round(duration * 100)), N = cues.length;
+const spans = cues.map((c) => {
+  let a = Number.isFinite(c.start) ? Math.round(c.start * 100) : 0, b = Number.isFinite(c.end) ? Math.round(c.end * 100) : 1;
+  a = Math.max(0, Math.min(durCs, a)); b = Math.max(0, Math.min(durCs, b));
+  return { a, b: Math.max(a, b) };
+});
+// 正常排轴不改动；只要存在重叠或某条放不下字数（0.01 秒精度字起点严格递增至少要 m-1 个百分秒间隔），
+// 就在「最小预算 lo/hi 包络」内一次性投影分界点，保证所有条非重叠且都放得下字，放不下才明确报错
+const charCount = (c) => Math.max(1, (c.chars || []).length || c.us.length);
+let needProject = false;
+for (let k = 0; k < N; k++) { const s = spans[k]; if (s.b - s.a < Math.max(1, charCount(cues[k]) - 1) || (k && s.a < spans[k - 1].b)) needProject = true; }
+if (needProject) {
+  const floorCs = Math.max(0, Math.min(durCs, spans[0].a)), ceilCs = durCs;
+  const need = cues.map((c) => Math.max(1, charCount(c) - 1));
+  const totalNeed = need.reduce((a, b) => a + b, 0);
+  if (totalNeed > ceilCs - floorCs) die(`音频有效时长 ${((ceilCs - floorCs) / 100).toFixed(2)} 秒在 0.01 秒精度下放不下 ${N} 条字幕（字总数太少的时间装不下），请精简稿子、合并字幕或换更长口播`);
+  const lo = [floorCs], hi = new Array(N + 1);
+  for (let k = 1; k <= N; k++) lo.push(lo[k - 1] + need[k - 1]);
+  hi[N] = ceilCs; for (let k = N - 1; k >= 1; k--) hi[k] = hi[k + 1] - need[k];
+  const x = new Array(N + 1); x[0] = floorCs; x[N] = ceilCs;
+  for (let k = 1; k < N; k++) {
+    const pref = Math.round((spans[k - 1].b + spans[k].a) / 2);
+    x[k] = Math.min(Math.max(pref, Math.max(lo[k], x[k - 1] + need[k - 1])), hi[k]);
+  }
+  for (let k = 0; k < N; k++) { spans[k].a = x[k]; spans[k].b = x[k + 1]; }
+}
+const toSec = (cs) => +(cs / 100).toFixed(2);
 // 条内文字：英文/数字中间的点保留（5.5），其余标点不进字幕
 const joinUs = (us) => us.map((u, i) => u.text + (i < us.length - 1 && /^\.$/.test((u.after || '').trim()) && /^[0-9]/.test(us[i + 1].text) && /[0-9]$/.test(u.text) ? '.' : '')).join('');
-const outCues = cues.map((c, k) => ({ id: k + 1, text: joinUs(c.us), start: r2(c.start), end: r2(c.end), sid: c.sid }));
+const outCues = cues.map((c, k) => ({ id: k + 1, text: joinUs(c.us), start: toSec(spans[k].a), end: toSec(spans[k].b), sid: c.sid }));
 const chars = [];
-cues.forEach((c, k) => { let last = outCues[k].start;
-  for (const ch of c.chars) { const st = Math.min(Math.max(ch.start, last, outCues[k].start), outCues[k].end), en = Math.min(Math.max(ch.end, st + 0.02), outCues[k].end); chars.push({ text: ch.text, start: r2(st), end: r2(en), cue: k + 1 }); last = st; } });
-outCues.forEach((c, k) => { c.show = r2(Math.max(0, k ? Math.max(c.start - 0.05, outCues[k - 1].end) : c.start - 0.05)); });
-outCues.forEach((c, k) => { c.hide = k + 1 < outCues.length ? outCues[k + 1].show : r2(duration); });
+cues.forEach((c, k) => {
+  const s = spans[k], m = Math.max(1, (c.chars || []).length || c.us.length);
+  const list = (c.chars && c.chars.length === m) ? c.chars : c.us.map((u, j) => ({ text: u.text, start: s.a / 100 + (s.b - s.a) / 100 * j / m, end: s.a / 100 + (s.b - s.a) / 100 * (j + 1) / m }));
+  const st = new Array(m), en = new Array(m); let prev = s.a - 1;
+  for (let i = 0; i < m; i++) {
+    const lo = Math.max(s.a, prev + 1), hi = s.b - (m - 1 - i), want = Math.round((Number.isFinite(list[i].start) ? list[i].start : s.a / 100) * 100);
+    st[i] = Math.min(Math.max(want, lo), hi); prev = st[i];
+  }
+  for (let i = 0; i < m; i++) {
+    const cap = i + 1 < m ? st[i + 1] : s.b, want = Math.round((Number.isFinite(list[i].end) ? list[i].end : list[i].start + 0.05) * 100);
+    en[i] = Math.min(Math.max(want, st[i]), cap);
+    chars.push({ text: list[i].text, start: toSec(st[i]), end: toSec(en[i]), cue: k + 1 });
+  }
+});
+const showCs = new Array(N);
+for (let k = 0; k < N; k++) {
+  const d = Math.max(0, spans[k].a - 5), lo = k === 0 ? 0 : showCs[k - 1] + 1, hi = durCs - (N - k);
+  if (lo > hi) die(`口播时长 ${(durCs / 100).toFixed(2)} 秒放不下 ${N} 条互不重叠的字幕显示区间，请合并长句或减少字幕条数`);
+  showCs[k] = Math.min(Math.max(d, lo), hi);
+}
+outCues.forEach((c, k) => { c.show = toSec(showCs[k]); c.hide = toSec(k + 1 < N ? showCs[k + 1] : durCs); });
 { // v1.3：口播最后一个字离文件结尾太近（不到 0.5 秒），画面来不及收尾，最后一个镜头的内容会一闪而过
   const lastEnd = outCues[outCues.length - 1].end, tail = duration - lastEnd;
   if (tail < 0.5) notes.push(`口播最后一个字在 ${lastEnd.toFixed(2)} 秒说完，离结尾只有 ${tail.toFixed(2)} 秒：片尾没有停顿，最后一个镜头的画面会一闪而过。在 分镜.json 里写 "duration": ${(Math.ceil((lastEnd + 1.2) * 10) / 10).toFixed(1)}（比口播长约 1 秒）让片尾多停一会儿——生成时间线时最后一条字幕会延到片尾，render.mjs 会在口播后面补静音`);
@@ -255,7 +338,7 @@ const J = {
   说明: '时间单位秒，都是口播音频里的时间。start/end 是语音起止；show/hide 是画面上显示字幕的时间（比语音早 0.05 秒出现，显示到下一条出现）。chars 是字级时间（英文词、数字算一个字）。',
   方法: method, 来源: { 音频: path.basename(audio), 稿子: scriptPath ? path.basename(scriptPath) : null },
   ...(fixes.length ? { 识别改正: fixes } : {}), ...(notes.length ? { 待核对: notes } : {}),
-  duration: r2(duration), speech: { start: outCues[0].start, end: outCues[outCues.length - 1].end }, text,
+  duration: toSec(durCs), speech: { start: outCues[0].start, end: outCues[outCues.length - 1].end }, text,
   sentences: sentences.map((s, i) => ({ id: i + 1, text: s.text, start: s.start, end: s.end, cues: s.cues })),
   cues: outCues.map(({ sid, ...c }) => c), chars,
 };
